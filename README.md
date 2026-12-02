@@ -94,7 +94,7 @@ This package ships **one node**:
 - **Sync** — Sync trigger, activity, configs, statuses (per-project URLs where applicable).
 - **Topic** — Topics (issues) CRUD.
 - **Checklist** — Checklist export and listing.
-- **User** — Users, invites, groups, email settings, project members (global and project-scoped lists), deactivate project member (inactive / privilege-level 0).
+- **User** — Users, invites, groups, email settings, project members (global and project-scoped lists), deactivate project member (inactive / privilege-level 0), and group management: create a group, add members by email, nest a group under parent groups or take it out, delete a group.
 - **Workflow** — Project workflows CRUD.
 - **Attachment** — List (also by IFC object + building), download, upload to topic (incl. presigned upload flow). **Link Document** attaches a project document to one element (GUID) or to a property value, i.e. to every element that has it; with *Skip If Already Linked* it never adds a duplicate.
 - **Building** — List/get buildings (model layers, floor plan layer, floors).
@@ -212,6 +212,24 @@ Limits:
 
 - Links on values that no element carries any more are not visited, because StreamBIM cannot list attachments without the value.
 - The match is on the exact filename stem: `A-101 rev B.pdf` does not match `A-101`.
+
+### Project groups
+
+The **User** resource can manage project groups. All operations are safe to run again.
+
+| Operation | What it does |
+|-----------|--------------|
+| **Create Group** | Creates a group with a name, and optionally an organization and description. If a group with that name already exists (case-insensitive), it returns that group with `alreadyExisted: true`. |
+| **Add Group Members** | Adds users by email. Use commas, semicolons or new lines between emails. Users already in the group are reported as `already-member`. A user StreamBIM rejects, usually someone who is not a project member yet, is reported as `error` and the rest are still added. |
+| **Add Parent Groups** / **Remove Parent Groups** | Puts a group under parent groups, or takes it out. Other children of the parent are kept. |
+| **Delete Group** | Takes the group out of its parent groups, then deletes it. |
+
+API notes:
+
+- **Nesting is changed on the parent.** StreamBIM ignores writes to a group's own `parent-groups`, so the node PATCHes the parent's `child-groups`. It sends the full child list back.
+- **A nested group cannot be deleted.** Delete Group takes it out of its parents first.
+- **Don't change the same parent from two runs at once.** The child list is read, changed and written back, so a parallel write can drop a child.
+- **Removing a member is not offered.** A project admin gets 403 on `DELETE /group-members/{id}`.
 
 ---
 
