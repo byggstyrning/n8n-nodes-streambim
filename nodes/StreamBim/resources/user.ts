@@ -24,6 +24,7 @@ import {
 	buildJsonApiBody,
 	relationshipNull,
 	relationshipRef,
+	relationshipRefs,
 } from '../helpers/jsonApiBody';
 import { projectMemberUserIdFromMemberId } from '../../shared/streamBimProjectMembers';
 import {
@@ -84,6 +85,36 @@ export const userOperations: INodePropertyOptions[] = [
 		action: 'List global users',
 	},
 	{
+		name: 'Create Group',
+		value: 'createGroup',
+		description: 'Create a project group (uses Project above). Returns the existing group if the name is already taken.',
+		action: 'Create a group',
+	},
+	{
+		name: 'Add Group Members',
+		value: 'addGroupMembers',
+		description: 'Add users (by email) to a project group; users already in the group are skipped',
+		action: 'Add members to a group',
+	},
+	{
+		name: 'Add Parent Groups',
+		value: 'addParentGroups',
+		description: 'Nest a group under one or more parent groups; existing parents are kept',
+		action: 'Add parent groups to a group',
+	},
+	{
+		name: 'Remove Parent Groups',
+		value: 'removeParentGroups',
+		description: 'Un-nest a group from one or more parent groups',
+		action: 'Remove parent groups from a group',
+	},
+	{
+		name: 'Delete Group',
+		value: 'deleteGroup',
+		description: 'Delete a project group by ID (it is first removed from any parent groups)',
+		action: 'Delete a group',
+	},
+	{
 		name: 'Deactivate Project Member',
 		value: 'deactivateProjectMember',
 		description:
@@ -142,6 +173,81 @@ export const userProperties: INodeProperties[] = [
 			'{\n  "data": {\n    "type": "project-members",\n    "id": "PROJECT_ID-user@example.com",\n    "attributes": {\n      "privilege-level": 0,\n      "send-invitation": false\n    },\n    "relationships": {\n      "project": { "data": { "type": "projects", "id": "PROJECT_ID" } },\n      "user": { "data": { "type": "users", "id": "user@example.com" } },\n      "user-organization": { "data": null }\n    }\n  }\n}\n',
 		description:
 			'Full JSON:API payload for PATCH .../project-members/{projectMemberID}. Used only when the Advanced toggle is on.',
+	},
+
+	// ── Group management ───────────────────────────────────────────
+	{
+		displayName: 'Group Name',
+		name: 'groupName',
+		type: 'string',
+		displayOptions: { show: { resource: USER_RESOURCE, operation: ['createGroup'] } },
+		default: '',
+		required: true,
+		placeholder: '@Sprinkler',
+		description: 'Display name of the new group',
+	},
+	{
+		displayName: 'Organization',
+		name: 'groupOrganization',
+		type: 'string',
+		displayOptions: { show: { resource: USER_RESOURCE, operation: ['createGroup'] } },
+		default: '',
+		description: 'Optional organization shown on the group',
+	},
+	{
+		displayName: 'Description',
+		name: 'groupDescription',
+		type: 'string',
+		displayOptions: { show: { resource: USER_RESOURCE, operation: ['createGroup'] } },
+		default: '',
+	},
+	{
+		displayName: 'Group Name or ID',
+		name: 'groupId',
+		type: 'options',
+		typeOptions: {
+			loadOptionsDependsOn: ['projectId'],
+			loadOptionsMethod: 'getGroups',
+		},
+		displayOptions: {
+			show: {
+				resource: USER_RESOURCE,
+				operation: ['addGroupMembers', 'addParentGroups', 'removeParentGroups', 'deleteGroup'],
+			},
+		},
+		default: '',
+		required: true,
+		description:
+			'Target group. Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>.',
+	},
+	{
+		displayName: 'Parent Group Names or IDs',
+		name: 'parentGroupIds',
+		type: 'multiOptions',
+		typeOptions: {
+			loadOptionsDependsOn: ['projectId'],
+			loadOptionsMethod: 'getGroups',
+		},
+		displayOptions: {
+			show: { resource: USER_RESOURCE, operation: ['addParentGroups', 'removeParentGroups'] },
+		},
+		default: [],
+		required: true,
+		description:
+			'Parent groups to add or remove. Choose from the list, or specify IDs using an <a href="https://docs.n8n.io/code/expressions/">expression</a>.',
+	},
+	{
+		displayName: 'User Emails',
+		name: 'groupMemberEmails',
+		type: 'string',
+		typeOptions: { rows: 4 },
+		displayOptions: {
+			show: { resource: USER_RESOURCE, operation: ['addGroupMembers'] },
+		},
+		default: '',
+		required: true,
+		placeholder: 'a@x.com, b@y.com',
+		description: 'Email addresses (comma, semicolon or newline separated). Users must already be project members. Failures are reported per email in the output.',
 	},
 
 	// ── Get (global) ────────────────────────────────────────────────
@@ -353,6 +459,82 @@ function parseSsoProviders(
 	return unique;
 }
 
+/** Split a free-text list of emails on comma/semicolon/whitespace; dedupe case-insensitively. */
+export function parseEmailList(raw: string): string[] {
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const part of raw.split(/[\s,;]+/)) {
+		const e = part.trim();
+		if (!e || seen.has(e.toLowerCase())) continue;
+		seen.add(e.toLowerCase());
+		out.push(e);
+	}
+	return out;
+}
+
+function relIds(data: IDataObject | undefined, rel: string): string[] {
+	const refs = (((data?.relationships as IDataObject | undefined)?.[rel] as IDataObject | undefined)
+		?.data as IDataObject[] | undefined) ?? [];
+	return refs.map((r) => String(r.id));
+}
+
+/**
+ * Add or remove `childId` in the parent's child-groups. StreamBIM ignores writes to a
+ * group's own parent-groups, so nesting is only changed from the parent side. The full
+ * current child list is sent back so existing children are kept. Returns whether it changed.
+ */
+async function setChildGroup(
+	ctx: IExecuteFunctions,
+	projectId: string,
+	tokenCache: StreamBimTokenCache,
+	parentId: string,
+	childId: string,
+	add: boolean,
+): Promise<boolean> {
+	const path = `/project-${projectId}/api/v1/v2/groups/${encodeURIComponent(parentId)}`;
+	const current = (await streamBimJsonApiRequest.call(ctx, 'GET', path, tokenCache, undefined, {})) as IDataObject;
+	const data = (current.data as IDataObject | undefined) ?? {};
+	const children = relIds(data, 'child-groups');
+	const has = children.includes(childId);
+	if (has === add) return false;
+	const next = add ? [...children, childId] : children.filter((id) => id !== childId);
+	await streamBimJsonApiRequest.call(
+		ctx,
+		'PATCH',
+		path,
+		tokenCache,
+		buildJsonApiBody({
+			type: 'groups',
+			id: parentId,
+			attributes: (data.attributes as IDataObject | undefined) ?? {},
+			relationships: {
+				'child-groups': relationshipRefs(next.map((id) => ({ type: 'groups', id }))),
+			},
+		}),
+		{},
+	);
+	return true;
+}
+
+async function findGroupByName(
+	ctx: IExecuteFunctions,
+	projectId: string,
+	tokenCache: StreamBimTokenCache,
+	name: string,
+): Promise<IDataObject | undefined> {
+	const res = (await streamBimJsonApiGetMany.call(
+		ctx,
+		`/project-${projectId}/api/v1/v2/groups`,
+		tokenCache,
+		{},
+		{ mode: 'all', pageLimit: 500, pageSkip: 0, maxPages: 20 },
+	)) as unknown;
+	const rows = (Array.isArray(res) ? res : ((res as IDataObject)?.data as IDataObject[])) ?? [];
+	return rows.find(
+		(r) => String((r.attributes as IDataObject | undefined)?.name ?? '').toLowerCase() === name.toLowerCase(),
+	);
+}
+
 export async function runUser(
 	ctx: IExecuteFunctions,
 	operation: string,
@@ -487,6 +669,156 @@ export async function runUser(
 			body,
 			{},
 		);
+	}
+
+	if (operation === 'createGroup') {
+		const name = String(ctx.getNodeParameter('groupName', i, '') ?? '').trim();
+		if (!name) {
+			throw new NodeOperationError(ctx.getNode(), 'Group name is required', { itemIndex: i });
+		}
+		const existing = await findGroupByName(ctx, projectId, tokenCache, name);
+		if (existing) return { ...existing, alreadyExisted: true };
+		const attributes: IDataObject = { name };
+		const org = String(ctx.getNodeParameter('groupOrganization', i, '') ?? '').trim();
+		const description = String(ctx.getNodeParameter('groupDescription', i, '') ?? '').trim();
+		if (org) attributes.organization = org;
+		if (description) attributes.description = description;
+		return streamBimJsonApiRequest.call(
+			ctx,
+			'POST',
+			`/project-${projectId}/api/v1/v2/groups`,
+			tokenCache,
+			buildJsonApiBody({ type: 'groups', attributes }),
+			{},
+		);
+	}
+
+	if (operation === 'deleteGroup') {
+		const groupId = String(ctx.getNodeParameter('groupId', i, '') ?? '').trim();
+		if (!groupId) {
+			throw new NodeOperationError(ctx.getNode(), 'Group is required', { itemIndex: i });
+		}
+		// StreamBIM refuses to delete a group that is still nested under a parent.
+		const groupDoc = (await streamBimJsonApiRequest.call(
+			ctx,
+			'GET',
+			`/project-${projectId}/api/v1/v2/groups/${encodeURIComponent(groupId)}`,
+			tokenCache,
+			undefined,
+			{},
+		)) as IDataObject;
+		for (const parentId of relIds(groupDoc.data as IDataObject | undefined, 'parent-groups')) {
+			await setChildGroup(ctx, projectId, tokenCache, parentId, groupId, false);
+		}
+		await streamBimJsonApiRequest.call(
+			ctx,
+			'DELETE',
+			`/project-${projectId}/api/v1/v2/groups/${encodeURIComponent(groupId)}`,
+			tokenCache,
+			undefined,
+			{},
+		);
+		return { deleted: true, groupId };
+	}
+
+	if (operation === 'addParentGroups' || operation === 'removeParentGroups') {
+		const groupId = String(ctx.getNodeParameter('groupId', i, '') ?? '').trim();
+		const rawParents = ctx.getNodeParameter('parentGroupIds', i, []) as string[] | string;
+		const parents = (Array.isArray(rawParents) ? rawParents : String(rawParents).split(','))
+			.map((id) => String(id).trim())
+			.filter(Boolean);
+		if (!groupId || parents.length === 0) {
+			throw new NodeOperationError(ctx.getNode(), 'Group and at least one parent group are required', {
+				itemIndex: i,
+			});
+		}
+		if (parents.includes(groupId)) {
+			throw new NodeOperationError(ctx.getNode(), 'A group cannot be its own parent', { itemIndex: i });
+		}
+		const add = operation === 'addParentGroups';
+		const results: IDataObject[] = [];
+		for (const parentId of parents) {
+			const changed = await setChildGroup(ctx, projectId, tokenCache, parentId, groupId, add);
+			results.push({
+				parentId,
+				status: changed ? (add ? 'added' : 'removed') : add ? 'already-parent' : 'not-a-parent',
+			});
+		}
+		return { groupId, results };
+	}
+
+	if (operation === 'addGroupMembers') {
+		const groupId = String(ctx.getNodeParameter('groupId', i, '') ?? '').trim();
+		if (!groupId) {
+			throw new NodeOperationError(ctx.getNode(), 'Group is required', { itemIndex: i });
+		}
+		const emails = parseEmailList(String(ctx.getNodeParameter('groupMemberEmails', i, '') ?? ''));
+		if (emails.length === 0) {
+			throw new NodeOperationError(ctx.getNode(), 'At least one email is required', { itemIndex: i });
+		}
+		const base = `/project-${projectId}/api/v1/v2`;
+		const groupDoc = (await streamBimJsonApiRequest.call(
+			ctx,
+			'GET',
+			`${base}/groups/${encodeURIComponent(groupId)}`,
+			tokenCache,
+			undefined,
+			{},
+		)) as IDataObject;
+		const memberRefs =
+			((((groupDoc.data as IDataObject | undefined)?.relationships as IDataObject | undefined)?.[
+				'group-members'
+			] as IDataObject | undefined)?.data as IDataObject[] | undefined) ?? [];
+		const byEmail = new Map<string, string>();
+		for (const ref of memberRefs) {
+			const memberDoc = (await streamBimJsonApiRequest.call(
+				ctx,
+				'GET',
+				`${base}/group-members/${encodeURIComponent(String(ref.id))}`,
+				tokenCache,
+				undefined,
+				{},
+			)) as IDataObject;
+			const row = (memberDoc.data as IDataObject | undefined) ?? {};
+			const rel = ((row.relationships as IDataObject | undefined)?.user as IDataObject | undefined)
+				?.data as IDataObject | undefined;
+			const email = String(
+				(row.attributes as IDataObject | undefined)?.email ?? rel?.id ?? '',
+			).toLowerCase();
+			if (email) byEmail.set(email, String(row.id ?? ref.id));
+		}
+		const results: IDataObject[] = [];
+		for (const email of emails) {
+			if (byEmail.has(email.toLowerCase())) {
+				results.push({ email, status: 'already-member' });
+				continue;
+			}
+			try {
+				await streamBimJsonApiRequest.call(
+					ctx,
+					'POST',
+					`${base}/group-members`,
+					tokenCache,
+					buildJsonApiBody({
+						type: 'group-members',
+						relationships: {
+							group: relationshipRef('groups', groupId),
+							user: relationshipRef('users', email),
+						},
+					}),
+					{},
+				);
+				results.push({ email, status: 'added' });
+			} catch (error) {
+				// One bad address (e.g. not a project member) must not abort the rest of the batch.
+				results.push({
+					email,
+					status: 'error',
+					message: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+		return { groupId, results };
 	}
 
 	if (operation === 'inviteUser') {
